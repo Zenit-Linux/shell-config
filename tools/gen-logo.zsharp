@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Generuje logo Zenit Linux dla fastfetch na podstawie website/images/icon.png.
+
+Wyniki (katalog fastfetch/logo/):
+  zenit.ansi        - 48x20 kolumn, 24-bitowy kolor, półbloki ▀▄ (dwa „piksele” w jednej komórce); typ logo: file-raw
+  zenit-small.ansi  - 34x14 kolumn, ta sama technika; dla okien węższych niż 100 kolumn i konsoli TTY
+  zenit.png         - ikona 256x256 dla protokołów obrazkowych (kitty, sixel, iterm)
+
+Użycie:
+  python3 tools/gen-logo.py ścieżka/do/icon.png [--out fastfetch/logo]
+Wymaga: Pillow (pip install pillow). Skrypt jest potrzebny tylko przy zmianie ikony;
+instalator (install.zsharp) niczego nie generuje, tylko kopiuje gotowe pliki.
+"""
+import argparse
+import os
+import sys
+
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+ESC = "\x1b"
+ALPHA_CUT = 0.5  # poniżej tego krycia piksel traktujemy jako przezroczysty
+OUTLINE_FLOOR = (20, 44, 110)  # kolor, do którego „podnosimy” czarny obrys ikony
+
+
+def load_cropped(path):
+    im = Image.open(path).convert("RGBA")
+    bbox = im.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+    if bbox is None:
+        sys.exit("ikona jest w całości przezroczysta")
+    return im.crop(bbox)
+
+
+def premult_resize(im, size):
+    """Zmniejsza obraz z uśrednianiem w przestrzeni z mnożeniem przez alfę (bez ciemnych obwódek)."""
+    r, g, b, a = im.split()
+    pm = Image.merge("RGBA", (
+        Image.composite(r, Image.new("L", im.size, 0), a),
+        Image.composite(g, Image.new("L", im.size, 0), a),
+        Image.composite(b, Image.new("L", im.size, 0), a),
+        a,
+    ))
+    small = pm.resize(size, Image.BOX)
+    px = small.load()
+    out = Image.new("RGBA", size)
+    op = out.load()
+    for y in range(size[1]):
+        for x in range(size[0]):
+            pr, pg, pb, pa = px[x, y]
+            if pa == 0:
+                op[x, y] = (0, 0, 0, 0)
+            else:
+                k = 255.0 / pa
+                op[x, y] = (min(255, int(pr * k)), min(255, int(pg * k)), min(255, int(pb * k)), pa)
+    return out
+
+
+def tune(im):
+    """Poprawki pod mały rozmiar: czarny obrys -> granat (widoczny na ciemnym tle),
+    wyostrzenie samej jasności (odcień zostaje) i lekki kontrast. Obraz jest malutki, więc pętle po pikselach wystarczą."""
+    w, h = im.size
+    rgb = im.convert("RGB")
+    lum_img = ImageOps.grayscale(rgb)
+    sharp_img = lum_img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=90, threshold=2))
+    px, lp, sp = rgb.load(), lum_img.load(), sharp_img.load()
+    out = Image.new("RGB", (w, h))
+    op = out.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            l, ls = lp[x, y], sp[x, y]
+            # 1) czerń/cienie -> granat (proporcjonalnie do ciemności)
+            m = max(0.0, min(1.0, (0.16 - l / 255.0) / 0.16)) * 0.85
+            r = r * (1 - m) + OUTLINE_FLOOR[0] * m
+            g = g * (1 - m) + OUTLINE_FLOOR[1] * m
+            b = b * (1 - m) + OUTLINE_FLOOR[2] * m
+            # 2) wyostrzenie jasności z zachowaniem odcienia (współczynnik ograniczony)
+            k = (ls + 8.0) / (l + 8.0)
+            k = max(0.65, min(1.6, k))
+            r, g, b = r * k, g * k, b * k
+            # 3) kontrast względem środka skali
+            r, g, b = [(v - 128) * 1.1 + 128 for v in (r, g, b)]
+            op[x, y] = tuple(int(max(0, min(255, round(v)))) for v in (r, g, b))
+    out = out.convert("RGBA")
+    out.putalpha(im.getchannel("A"))
+    return out
+
+
+def ansi_halfblocks(im):
+    w, h = im.size
+    if h % 2:
+        im = im.crop((0, 0, w, h - 1))
+        h -= 1
+    px = im.load()
+
+    def get(x, y):
+        r, g, b, a = px[x, y]
+        return (r, g, b) if a / 255.0 >= ALPHA_CUT else None
+
+    lines = []
+    for y in range(0, h, 2):
+        row = []
+        for x in range(w):
+            top, bot = get(x, y), get(x, y + 1)
+            if top is None and bot is None:
+                row.append(f"{ESC}[0m ")
+            elif bot is None:
+                row.append(f"{ESC}[0;38;2;{top[0]};{top[1]};{top[2]}m\u2580")
+            elif top is None:
+                row.append(f"{ESC}[0;38;2;{bot[0]};{bot[1]};{bot[2]}m\u2584")
+            else:
+                row.append(
+                    f"{ESC}[0;38;2;{top[0]};{top[1]};{top[2]};48;2;{bot[0]};{bot[1]};{bot[2]}m\u2580"
+                )
+        lines.append("".join(row) + f"{ESC}[0m")
+    return lines, w, h // 2
+
+
+SIZES = {"zenit.ansi": 48, "zenit-small.ansi": 34}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("icon")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "fastfetch", "logo"))
+    a = ap.parse_args()
+
+    os.makedirs(a.out, exist_ok=True)
+    src = load_cropped(a.icon)
+    w, h = src.size
+
+    for name, cols in SIZES.items():
+        px_h = max(2, round(cols * h / w))
+        if px_h % 2:
+            px_h += 1
+        small = tune(premult_resize(src, (cols, px_h)))
+        lines, cw, ch = ansi_halfblocks(small)
+        with open(os.path.join(a.out, name), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"{name}: {cw}x{ch}  (width/height dla fastfetch)")
+
+    side = 256
+    sq = Image.new("RGBA", (max(w, h), max(w, h)), (0, 0, 0, 0))
+    sq.paste(src, ((sq.width - w) // 2, (sq.height - h) // 2))
+    sq.resize((side, side), Image.LANCZOS).save(os.path.join(a.out, "zenit.png"), optimize=True)
+    print("zenit.png: 256x256")
+
+
+if __name__ == "__main__":
+    main()
