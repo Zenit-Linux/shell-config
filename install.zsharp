@@ -1,1 +1,301 @@
+#!/usr/bin/env zsi
+##
+ * Instalator konfiguracji fish i fastfetch dla Zenit Linux (repozytorium shell-config).
+ *
+ *   zsi install.zsharp                 instalacja dla bieżącego użytkownika (~/.config/fish, ~/.config/fastfetch)
+ *   zsi install.zsharp --system        dodatkowo do /etc/skel (konfigurację dostają nowi użytkownicy)
+ *   zsi install.zsharp --dry-run       tylko pokaż, co zostałoby zrobione
+ *
+ * Co robi:
+ *   1. instaluje pakiety fish i fastfetch (zypper; w wariancie atomowym przez `zenit-atomic install`, zmiana po restarcie),
+ *   2. kopiuje fish/ i fastfetch/ do ~/.config; istniejące, różniące się pliki zachowuje jako *.zenit-bak-RRRRMMDD-GGMMSS,
+ *   3. opcjonalnie ustawia fish jako powłokę logowania (chsh).
+ * Uruchamiaj jako zwykły użytkownik: sudo jest wywoływane tylko tam, gdzie trzeba. Przy `sudo zsi install.zsharp`
+ * konfiguracja trafia do katalogu domowego użytkownika z $SUDO_USER (pliki dostają jego właściciela).
+ * Pliki 99-local.fish i własne funkcje użytkownika nie są ruszane.
+##
+import Std.Os;
+import Std.Sh;
+import Std.Path;
+import Std.Args;
+import Std.Suse;
 
+func spec() {
+    return [
+        "name" => "zsi install.zsharp",
+        "summary" => "Instaluje konfigurację fish i fastfetch (logo Zenit Linux) w systemie Zenit Linux.",
+        "options" => [
+            ["long" => "system", "short" => "s", "flag" => true, "help" => "dodatkowo zainstaluj w /etc/skel (nowi użytkownicy; wymaga sudo)"],
+            ["long" => "skip-packages", "flag" => true, "help" => "nie instaluj pakietów fish i fastfetch"],
+            ["long" => "set-shell", "flag" => true, "help" => "ustaw fish jako powłokę logowania bez pytania"],
+            ["long" => "skip-shell", "flag" => true, "help" => "nie pytaj o zmianę powłoki logowania"],
+            ["long" => "yes", "short" => "y", "flag" => true, "help" => "odpowiadaj „tak” na pytania"],
+            ["long" => "dry-run", "short" => "n", "flag" => true, "help" => "nic nie zmieniaj, tylko wypisz kroki"]
+        ]
+    ];
+}
+
+##
+ * Łączy dwie listy w jedną (Z# nie ma wbudowanego array_merge).
+##
+func concat($a, $b) {
+    foreach ($b as $x) { $a[] = $x; }
+    return $a;
+}
+
+# ───────────────────────── użytkownik docelowy ─────────────────────────
+
+func idOut($args) {
+    $r = Sh.run("id", $args);
+    return $r["ok"] ? trim($r["stdout"]) : null;
+}
+
+##
+ * Użytkownik, któremu instalujemy konfigurację: bieżący, a przy uruchomieniu przez sudo — $SUDO_USER.
+ * Zwraca ["user", "group", "home", "other"], gdzie other = true, gdy działamy jako root dla kogoś innego.
+##
+func resolveTarget() {
+    $me = idOut(["-un"]);
+    if ($me === null) { $me = Sh.user(); }
+    $user = $me;
+    if (Sh.isRoot()) {
+        $s = Os.env("SUDO_USER", "");
+        if ($s !== "" && $s !== "root") { $user = $s; }
+    }
+    $home = null;
+    $pw = Sh.run("getent", ["passwd", $user]);
+    if ($pw["ok"]) {
+        $f = split(trim($pw["stdout"]), ":");
+        if (count($f) >= 6) { $home = $f[5]; }
+    }
+    if ($home === null || $home === "") { $home = Os.home(); }
+    if ($home === null) { throw new Exception("nie można ustalić katalogu domowego użytkownika " . $user); }
+    $g = idOut(["-gn", $user]);
+    return ["user" => $user, "group" => ($g === null ? $user : $g), "home" => $home, "other" => $user !== $me];
+}
+
+# ───────────────────────── pliki ─────────────────────────
+
+func runPriv($prog, $args, $root) {
+    if ($root) {
+        $e = Sh.elevate($prog, $args);
+        return Sh.run($e[0], $e[1]);
+    }
+    return Sh.run($prog, $args);
+}
+
+##
+ * Lista par [źródło, ścieżka względem ~/.config] dla wszystkich plików z fish/ i fastfetch/ repozytorium.
+##
+func collect($repo) {
+    $out = [];
+    foreach (["fish", "fastfetch"] as $d) {
+        $base = $repo . "/" . $d;
+        if (!Sh.isDir($base)) { throw new Exception("brak katalogu " . $base . " (uruchom skrypt z pełnego klona shell-config)"); }
+        foreach (Os.walk($base) as $p) {
+            if (Sh.isFile($p)) { $out[] = [$p, $d . substr($p, strlen($base))]; }
+        }
+    }
+    return $out;
+}
+
+##
+ * Kopiuje jeden plik. Identyczny — pomija; różniący się — najpierw przenosi do kopii zapasowej.
+ * Zwraca ["status" => "new"|"updated"|"same", "backup" => ścieżka|null]. Kopiowanie robi `install`, więc pliki binarne (png) są bezpieczne.
+##
+func put($src, $dst, $stamp, $dry, $root) {
+    $existed = Os.exists($dst);
+    if ($existed && Sh.ok("cmp", ["-s", $src, $dst])) { return ["status" => "same", "backup" => null]; }
+    $backup = null;
+    if ($existed) { $backup = $dst . ".zenit-bak-" . $stamp; }
+    $status = $existed ? "updated" : "new";
+    if ($dry) { return ["status" => $status, "backup" => $backup]; }
+    if ($backup !== null) { Sh.check(runPriv("mv", ["--", $dst, $backup], $root), "kopia zapasowa " . $dst); }
+    Sh.check(runPriv("install", ["-D", "-m", "0644", "--", $src, $dst], $root), "kopiowanie do " . $dst);
+    return ["status" => $status, "backup" => $backup];
+}
+
+##
+ * Kopiuje całe drzewo konfiguracji do $cfgDir (np. ~/.config) i wypisuje wynik; zwraca listę kopii zapasowych.
+##
+func deploy($pairs, $cfgDir, $stamp, $dry, $root) {
+    $backups = [];
+    $n = ["new" => 0, "updated" => 0, "same" => 0];
+    foreach ($pairs as $pair) {
+        $dst = $cfgDir . "/" . $pair[1];
+        $r = put($pair[0], $dst, $stamp, $dry, $root);
+        $n[$r["status"]] = $n[$r["status"]] + 1;
+        if ($r["status"] !== "same") {
+            Sh.info(($dry ? "[próba] " : "") . ($r["status"] === "new" ? "nowy      " : "zmieniony ") . $dst);
+        }
+        if ($r["backup"] !== null) { $backups[] = $r["backup"]; }
+    }
+    Sh.success($cfgDir . ": nowe " . $n["new"] . ", zmienione " . $n["updated"] . ", bez zmian " . $n["same"]);
+    return $backups;
+}
+
+# ───────────────────────── pakiety ─────────────────────────
+
+func missingPackages($names) {
+    $missing = [];
+    foreach ($names as $p) { if (!Suse.isInstalled($p)) { $missing[] = $p; } }
+    return $missing;
+}
+
+func installPackages($dry) {
+    $wanted = ["fish", "fastfetch"];
+    if (!Suse.isSuse()) {
+        Sh.warn("to nie wygląda na Zenit Linux / openSUSE — pomijam pakiety. Zainstaluj ręcznie: " . join($wanted, ", "));
+        return null;
+    }
+    $missing = missingPackages($wanted);
+    if (count($missing) === 0) {
+        Sh.success("pakiety już zainstalowane: " . join($wanted, ", "));
+        return null;
+    }
+
+    # w wariancie atomowym pakiety trafiają do nowej migawki i działają dopiero po restarcie
+    if (Sh.isFile("/etc/zenit/atomic")) {
+        $line = "zenit-atomic install " . join($missing, " ");
+        if ($dry) { Sh.info("[próba] sudo " . $line); return null; }
+        if (Os.which("zenit-atomic") === null) { throw new Exception("brak polecenia zenit-atomic w wariancie atomowym"); }
+        Sh.info("instaluję w nowej migawce: " . join($missing, ", "));
+        $e = Sh.elevate("zenit-atomic", concat(["install"], $missing));
+        if (Sh.interactive($e[0], $e[1]) !== 0) { throw new Exception("zenit-atomic install nie powiódł się"); }
+        Sh.warn("wariant atomowy: pakiety będą dostępne po restarcie (sudo zenit-atomic reboot)");
+        return null;
+    }
+
+    $avail = [];
+    foreach ($missing as $p) {
+        if (count(Suse.search($p, ["exact" => true])) > 0) { $avail[] = $p; }
+        else { Sh.warn("pakiet " . $p . " nie jest dostępny w skonfigurowanych repozytoriach — pomijam"); }
+    }
+    if (count($avail) === 0) { return null; }
+    if (!$dry && !Sh.isRoot() && Os.which("sudo") === null) {
+        throw new Exception("instalacja pakietów wymaga roota, a w systemie nie ma sudo (uruchom jako root albo użyj --skip-packages)");
+    }
+    Sh.info("zypper install " . join($avail, " "));
+    $r = Suse.install($avail);
+    if (has_key($r, "dry")) {
+        Sh.info("[próba] " . $r["stdout"]);
+        return null;
+    }
+    # Std.Suse uznaje kody 100–199 (w tym 127 = brak polecenia) za informacje, więc sprawdzamy wynik osobno
+    $still = missingPackages($avail);
+    if (count($still) > 0) { Sh.warn("nie udało się zainstalować: " . join($still, ", ") . " — zainstaluj ręcznie: sudo zypper install " . join($still, " ")); }
+    else { Sh.success("zainstalowano: " . join($avail, ", ")); }
+    return null;
+}
+
+# ───────────────────────── powłoka logowania ─────────────────────────
+
+func currentShellIsFish() {
+    $s = Os.env("SHELL", "");
+    return ends_with($s, "/fish");
+}
+
+func setLoginShell($target, $dry, $force, $skip) {
+    if ($skip) { return null; }
+    $fish = Os.which("fish");
+    if ($fish === null) {
+        Sh.warn("fish nie jest jeszcze zainstalowany (wariant atomowy: po restarcie) — powłokę zmienisz później: chsh -s $(which fish)");
+        return null;
+    }
+    if (currentShellIsFish()) { return null; }
+    if (!$force && !Sh.confirm("Ustawić fish jako domyślną powłokę użytkownika " . $target["user"] . "?", false)) {
+        Sh.info("pomijam; później: chsh -s " . $fish);
+        return null;
+    }
+    if ($dry) { Sh.info("[próba] chsh -s " . $fish . " " . $target["user"]); return null; }
+
+    # chsh akceptuje tylko powłoki wpisane w /etc/shells
+    $listed = Sh.ok("grep", ["-qx", $fish, "/etc/shells"]);
+    if (!$listed) {
+        $e = Sh.elevate("sh", ["-c", "printf '%s\\n' " . Sh.quote($fish) . " >> /etc/shells"]);
+        Sh.check(Sh.run($e[0], $e[1]), "dopisanie " . $fish . " do /etc/shells");
+    }
+    if (Sh.isRoot()) {
+        Sh.check(Sh.run("chsh", ["-s", $fish, $target["user"]]), "chsh");
+    } else if (Sh.interactive("chsh", ["-s", $fish]) !== 0) {
+        throw new Exception("chsh nie powiódł się");
+    }
+    Sh.success("powłoka logowania: " . $fish . " (zadziała po ponownym zalogowaniu)");
+    return null;
+}
+
+# ───────────────────────── całość ─────────────────────────
+
+func run($o) {
+    $dry = $o["dry-run"];
+    if ($dry) { Os.setEnv("ZS_SUSE_DRY_RUN", "1"); }
+    if ($o["yes"]) { Os.setEnv("SH_YES", "1"); }
+
+    $repo = Path.dirname(Path.absolute(System.args()[0]));
+    $target = resolveTarget();
+    $stamp = Sh.out("date", ["+%Y%m%d-%H%M%S"]);
+    $pairs = collect($repo);
+
+    Sh.step("Zenit Linux — instalacja konfiguracji fish i fastfetch" . ($dry ? " (próba, nic nie zmieniam)" : ""));
+    Sh.info("użytkownik: " . $target["user"] . ", katalog: " . $target["home"]);
+
+    if (!$o["skip-packages"]) {
+        Sh.step("Pakiety");
+        try { installPackages($dry); }
+        catch (Exception $e) { Sh.warn($e->getMessage() . " — kontynuuję z samą konfiguracją"); }
+    }
+
+    Sh.step("Konfiguracja użytkownika");
+    $cfg = $target["home"] . "/.config";
+    $xdg = Os.env("XDG_CONFIG_HOME", "");
+    if (!$target["other"] && $xdg !== "") { $cfg = $xdg; }
+    $cfgExisted = Sh.isDir($cfg);
+    $backups = deploy($pairs, $cfg, $stamp, $dry, false);
+
+    # root instalujący dla $SUDO_USER: oddaj pliki właścicielowi
+    if ($target["other"] && !$dry) {
+        $owner = $target["user"] . ":" . $target["group"];
+        $paths = [$cfg . "/fish", $cfg . "/fastfetch"];
+        Sh.check(Sh.run("chown", concat(["-R", $owner], $paths)), "chown " . $owner);
+        if (!$cfgExisted) { Sh.check(Sh.run("chown", [$owner, $cfg]), "chown " . $cfg); }
+    }
+
+    if ($o["system"]) {
+        Sh.step("Konfiguracja systemowa (/etc/skel)");
+        $skel = "/etc/skel/.config";
+        $backups = concat($backups, deploy($pairs, $skel, $stamp, $dry, !Sh.isRoot()));
+    }
+
+    Sh.step("Powłoka logowania");
+    setLoginShell($target, $dry, $o["set-shell"], $o["skip-shell"]);
+
+    echo "";
+    if (count($backups) > 0) {
+        Sh.warn("istniejące pliki zachowano jako kopie zapasowe:");
+        foreach ($backups as $b) { echo "   " . $b; }
+    }
+    Sh.success("gotowe. Otwórz nowy terminal albo uruchom: fish");
+    Sh.info("wyłączenie fastfetch przy starcie: set -gx ZENIT_FASTFETCH 0 (w ~/.config/fish/conf.d/99-local.fish)");
+    return 0;
+}
+
+func main() {
+    $s = spec();
+    try {
+        $p = Args.parse($s);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        echo Args.usage($s);
+        return 2;
+    }
+    if ($p["help"]) {
+        echo Args.usage($s);
+        return 0;
+    }
+    try {
+        return run($p["opts"]);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+}
